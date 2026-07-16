@@ -1,5 +1,8 @@
 #define WIFI_MANAGE_H
 
-void connectWifi(const char* ssid, const char* password);
+#include <Arduino.h>
 
+void connectWifi();
+String getLocalIP();
+int getRssi();
 
