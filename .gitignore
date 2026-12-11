@@ -2,3 +2,5 @@ build/
 *.bin
 *.elf
 .vscode/
+__pycache__/
+*.pyc

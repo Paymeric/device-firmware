@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "esp32": {
+      "command": "python",
+      "args": ["src/ai/mcp/esp32_mcp.py"],
+      "env": { "ESP32_URL": "http://10.189.15.143" }
+    }
+  }
+}
