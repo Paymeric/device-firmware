@@ -1,9 +1,11 @@
+#include <WiFi.h>
 #include <Wire.h>
 
 #include "src/config.h"
 #include "src/core/wifi/WifiManage.h"
 #include "src/core/device/Device.h"
 #include "src/core/http/HttpManage.h"
+#include "src/core/coap/CoapManage.h"
 #include "src/sensors/accelerometer/Mpu6050.h"
 
 void setup() {
@@ -17,9 +19,12 @@ void setup() {
   }
 
   connectWifi(WIFI_SSID, WIFI_PASSWORD);
+  WiFi.setSleep(WIFI_POWER_SAVE);
   setupHttpServer();
+  setupCoap();
 }
 
 void loop() {
   handleHttpClient();
+  handleCoap();
 }
