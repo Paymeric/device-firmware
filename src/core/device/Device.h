@@ -15,4 +15,6 @@ String statusJson();
 LedResult setLed(String name, bool on);
 String ledsJson();
 
+int stateVersion();
+
 #endif

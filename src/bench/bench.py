@@ -2,11 +2,15 @@ import os
 import random
 import socket
 import statistics
+import sys
+import threading
 import time
 
 ESP32_IP = os.environ.get("ESP32_IP", "10.129.56.143")
 N = int(os.environ.get("BENCH_N", "30"))
 LABEL = os.environ.get("BENCH_LABEL", "veille Wi-Fi active")
+MQTT_BROKER = os.environ.get("MQTT_BROKER", "broker.hivemq.com")
+MQTT_TOPIC = os.environ.get("MQTT_TOPIC", "llmthings/aymeric")
 
 # Energy model: ESP32-C6-WROOM-1 datasheet, 3.3 V, table 6-4 (Wi-Fi active mode)
 VOLTAGE = 3.3
@@ -19,11 +23,12 @@ MAC_OVERHEAD = 34   # bytes added by Wi-Fi to every frame
 FRAMES = {
     "http": {"tx": 4, "rx": 5, "header": 40},   # TCP: handshake, request, response, close
     "coap": {"tx": 1, "rx": 1, "header": 28},   # UDP: one datagram each way
+    "mqtt": {"tx": 3, "rx": 2, "header": 40},   # TCP already open: command in, status + leds out, acks
 }
 
 TESTS = {
-    "read":  {"http": ("GET", "/api/led/status", b""), "coap": ("GET", "led/status", b"")},
-    "write": {"http": ("POST", "/api/led/on?name=red", b""), "coap": ("POST", "led/on", b"red")},
+    "read":  {"http": ("GET", "/api/led/status", b""), "coap": ("GET", "led/status", b""), "mqtt": ("PUB", "leds", b"")},
+    "write": {"http": ("POST", "/api/led/on?name=red", b""), "coap": ("POST", "led/on", b"red"), "mqtt": ("PUB", "led on red", b"")},
 }
 
 
@@ -90,7 +95,66 @@ def coap(method, path, payload):
     return time.perf_counter() - start, len(request), len(response), coap_payload(response)
 
 
-PROTOCOLS = {"http": http, "coap": coap}
+def mqtt_size(topic, payload):
+    remaining = 2 + len(topic) + len(payload)
+    return 1 + (1 if remaining < 128 else 2) + remaining
+
+
+mqtt_state = {"client": None, "event": threading.Event()}
+
+
+def mqtt_client():
+    if mqtt_state["client"] is None:
+        import paho.mqtt.client as paho
+
+        def on_message(client, userdata, msg):
+            if msg.retain:
+                return
+            mqtt_state[msg.topic.rsplit("/", 1)[-1]] = (time.perf_counter(), msg.payload)
+            if msg.topic.endswith("/leds"):
+                mqtt_state["event"].set()
+
+        client = paho.Client(paho.CallbackAPIVersion.VERSION2)
+        client.on_message = on_message
+        client.connect(MQTT_BROKER, 1883)
+        client.subscribe(MQTT_TOPIC + "/#")
+        client.loop_start()
+        time.sleep(2)
+        mqtt_state["client"] = client
+    return mqtt_state["client"]
+
+
+def mqtt(method, command, payload):
+    client = mqtt_client()
+    mqtt_state["event"].clear()
+    start = time.perf_counter()
+    client.publish(MQTT_TOPIC + "/cmd", command)
+    if not mqtt_state["event"].wait(5):
+        raise TimeoutError("no answer from the ESP32 over MQTT")
+    arrived, leds = mqtt_state["leds"]
+    sent = mqtt_size(MQTT_TOPIC + "/cmd", command.encode())
+    received = mqtt_size(MQTT_TOPIC + "/status", b'{"status":"active"}') + mqtt_size(MQTT_TOPIC + "/leds", leds)
+    return arrived - start, sent, received, leds
+
+
+def mqtt_push(seconds=30):
+    mqtt_client()
+    mqtt_state.pop("accelerometer", None)
+    count, size, last = 0, 0, None
+    end = time.time() + seconds
+    while time.time() < end:
+        item = mqtt_state.get("accelerometer")
+        if item and item is not last:
+            last = item
+            count += 1
+            size += mqtt_size(MQTT_TOPIC + "/accelerometer", item[1])
+        time.sleep(0.01)
+    if count:
+        print(f"\nmqtt push: {count} messages accelerometer en {seconds} s, {size // count} octets MQTT par message, "
+              f"aucune requête envoyée par le client")
+
+
+PROTOCOLS = {"http": http, "coap": coap, "mqtt": mqtt}
 
 
 def energy_uj(protocol, bytes_to_esp, bytes_from_esp):
@@ -100,10 +164,12 @@ def energy_uj(protocol, bytes_to_esp, bytes_from_esp):
     return VOLTAGE * (I_TX * t_tx + I_RX * t_rx) * 1e6
 
 
-def run():
+def run(selected):
     rows = []
     for test, calls in TESTS.items():
         for protocol, (method, path, payload) in calls.items():
+            if protocol not in selected:
+                continue
             send = PROTOCOLS[protocol]
             _, _, _, body = send(method, path, payload)
             print(f"{protocol} {test}: {body.decode(errors='replace')}")
@@ -126,7 +192,9 @@ def run():
     print("\n" + table)
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "results.md"), "a", encoding="utf-8") as out:
         out.write(f"\n### {LABEL} ({N} requêtes par cas, {time.strftime('%d/%m %H:%M')})\n\n{table}\n")
+    if "mqtt" in selected:
+        mqtt_push()
 
 
 if __name__ == "__main__":
-    run()
+    run(sys.argv[1:] or list(PROTOCOLS))

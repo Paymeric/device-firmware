@@ -6,6 +6,7 @@
 #include "src/core/device/Device.h"
 #include "src/core/http/HttpManage.h"
 #include "src/core/coap/CoapManage.h"
+#include "src/core/mqtt/MqttManage.h"
 #include "src/sensors/accelerometer/Mpu6050.h"
 
 void setup() {
@@ -22,9 +23,11 @@ void setup() {
   WiFi.setSleep(WIFI_POWER_SAVE);
   setupHttpServer();
   setupCoap();
+  setupMqtt();
 }
 
 void loop() {
   handleHttpClient();
   handleCoap();
+  handleMqtt();
 }

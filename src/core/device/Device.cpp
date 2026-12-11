@@ -7,6 +7,7 @@ static bool ledStates[] = {false, false, false};
 static const int NB_LEDS = 3;
 
 static bool active = true;
+static int version = 0;
 
 void initDevice() {
   for (int i = 0; i < NB_LEDS; i++) {
@@ -21,6 +22,7 @@ bool isActive() {
 
 void setActive(bool value) {
   active = value;
+  version++;
   if (!active) {
     for (int i = 0; i < NB_LEDS; i++) {
       digitalWrite(ledPins[i], LOW);
@@ -51,6 +53,7 @@ LedResult setLed(String name, bool on) {
       found = true;
     }
   }
+  if (found) version++;
   return found ? LED_OK : LED_UNKNOWN;
 }
 
@@ -62,4 +65,8 @@ String ledsJson() {
   }
   json += "]}";
   return json;
+}
+
+int stateVersion() {
+  return version;
 }

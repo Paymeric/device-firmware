@@ -1,150 +1,148 @@
 # device-firmware
 
-Firmware ESP32-C6 + agent IA. Carte : ESP32-C6-DevKitC-1 (Arduino IDE, carte "ESP32C6 Dev Module").
+Projet IoT : une carte ESP32-C6 (ESP32-C6-DevKitC-1) qui propose des services sur le réseau en HTTP, CoAP et MQTT, avec un agent IA qui peut la piloter en langage naturel grâce à MCP.
 
-## Structure
+## Organisation du code
 
 ```
-device-firmware.ino          point d'entrée Arduino (setup / loop)
+device-firmware.ino          setup() et loop()
 src/
-  config.h                   Wi-Fi, broches
+  config.h                   Wi-Fi, broches, broker MQTT
   core/
-    wifi/                    connexion Wi-Fi
-    device/                  état de la carte (active / inactive) et LED
-    http/                    serveur HTTP REST + description des services (GET /api)
+    wifi/                    connexion au Wi-Fi
+    device/                  état de la carte (active / inactive) et gestion des LED
+    http/                    serveur HTTP + GET /api qui liste les services
     coap/                    serveur CoAP
-    sleep/                   mise en veille réelle (esp_light_sleep_start, pas encore utilisée)
+    mqtt/                    client MQTT
+    sleep/                   vraie mise en veille (fournie, pas encore utilisée)
   sensors/
-    accelerometer/           MPU6050 (GY-521) en I2C
+    accelerometer/           MPU6050 (module GY-521) en I2C
   ai/
     mcp/esp32_mcp.py         serveur MCP
-    agents/agent.py          agent : langage naturel -> LLM -> outils MCP
-  bench/bench.py             mesures de performance HTTP / CoAP
+    agents/agent.py          petit agent : phrase -> LLM -> outils MCP
+  bench/bench.py             script de mesure HTTP / CoAP / MQTT
   readme.md
   requirements.txt
-.mcp.json                    configuration MCP pour Claude Code
+.mcp.json                    config MCP pour Claude Code
 ```
 
-`core/device` contient la logique (LED, état). Les protocoles (`http`, `coap`) ne font qu'appeler ces fonctions : le comportement est le même quel que soit le protocole.
+On a mis la logique (allumer une LED, passer en veille...) dans `core/device`. HTTP, CoAP et MQTT appellent juste ces fonctions, comme ça la carte réagit pareil peu importe le protocole utilisé.
 
-## Matériel
+## Montage
 
-| Élément | Broche ESP32-C6 |
+| Composant | Broche de l'ESP32-C6 |
 |---|---|
-| LED rouge / verte / bleue (+ résistance 220 Ω) | GPIO 18 / 19 / 20, masse sur G |
+| LED rouge / verte / bleue, chacune avec une résistance de 220 Ω | GPIO 18 / 19 / 20, masse sur G |
 | GY-521 VCC / GND | 3V3 / G |
 | GY-521 SCL / SDA | GPIO 22 / GPIO 23 |
 
 ## Installation
 
-1. Arduino IDE 2 + paquet "esp32 by Espressif Systems", carte **ESP32C6 Dev Module**.
-   Bibliothèques (gestionnaire de bibliothèques) : **CoAP simple library**.
-2. Renseigner le Wi-Fi dans `src/config.h` (l'ESP32 ne fonctionne qu'en 2,4 GHz), téléverser, lire l'IP dans le moniteur série (115200 bauds).
-3. Côté PC : `pip install -r src/requirements.txt`
+1. Arduino IDE 2 avec le paquet "esp32 by Espressif Systems", carte "ESP32C6 Dev Module". Bibliothèques à installer : CoAP simple library et PubSubClient.
+2. Mettre le Wi-Fi dans `src/config.h` (attention, l'ESP32 ne marche qu'en 2,4 GHz, on a utilisé un partage de connexion), téléverser, puis récupérer l'IP dans le moniteur série (115200 bauds).
+3. Sur le PC : `pip install -r src/requirements.txt`
 
-## Partie 1 : LAN, HTTP, IA générative + MCP (tag `http`)
+Problèmes rencontrés au début : il a fallu installer le pilote CP210x pour que Windows voie la carte, et choisir "ESP32C6 Dev Module" et pas "ESP32 Dev Module" (erreur "Wrong chip" sinon).
 
-### Services REST
+## Partie 1 : HTTP et IA générative avec MCP (tag `http`)
 
-| Méthode | Route | Rôle |
+### Les services REST
+
+| Méthode | Route | Ce que ça fait |
 |---|---|---|
-| GET | `/api` | liste des services (méthode, chemin, description, paramètres) |
-| GET | `/api/core/status` | état, uptime, IP |
-| GET / POST | `/api/core/sleep` | lire l'état / passer en `inactive` (LED éteintes, capteur désactivé) |
-| GET / POST | `/api/core/wakeup` | lire l'état / repasser en `active` |
-| POST | `/api/led/on?name=red` | allumer une LED (toutes si pas de `name`) |
-| POST | `/api/led/off?name=red` | éteindre une LED (toutes si pas de `name`) |
+| GET | `/api` | liste tous les services avec leur description |
+| GET | `/api/core/status` | état, temps depuis le démarrage, IP |
+| GET / POST | `/api/core/sleep` | lire l'état / mettre en veille (LED éteintes, capteur bloqué) |
+| GET / POST | `/api/core/wakeup` | lire l'état / réveiller |
+| POST | `/api/led/on?name=red` | allumer une LED (toutes si on ne met pas de nom) |
+| POST | `/api/led/off?name=red` | éteindre une LED (toutes si on ne met pas de nom) |
 | GET | `/api/led/status` | état des LED |
 | GET | `/api/sensors/accelerometer` | accélération (g), gyroscope (°/s), température de la puce |
 
-Requêtes manuelles (PowerShell) :
+Exemples de requêtes à la main dans PowerShell :
 
 ```
 curl.exe http://<IP>/api
 curl.exe -X POST "http://<IP>/api/led/on?name=red"
-curl.exe http://<IP>/api/sensors/accelerometer
+curl.exe http://<IP>/api/led/status
 ```
 
-### MCP : pourquoi cette solution est flexible
+### Le serveur MCP
 
-Les outils MCP ne sont pas écrits à la main. Chaque route est déclarée sur l'ESP32 avec `addRoute(...)`, qui l'enregistre aussi dans `GET /api` avec sa description et ses paramètres.
-Au démarrage, `esp32_mcp.py` lit `GET /api` et crée un outil par service (`post_led_on`, `get_led_status`, ...).
-Ajouter une route sur l'ESP32 suffit donc pour que l'IA puisse l'utiliser, sans toucher au code Python.
-Deux outils génériques (`list_services`, `call_service`) restent disponibles même si la carte est injoignable au démarrage.
+Le prof voulait une solution MCP la plus flexible possible, et pas des outils écrits à la main. Notre idée : c'est la carte qui décrit elle-même ses services.
 
-Le serveur MCP parle le protocole standard (stdio), il fonctionne avec n'importe quel client MCP :
+Sur l'ESP32, chaque route est ajoutée avec `addRoute(...)`. Cette fonction déclare la route ET l'ajoute à la liste renvoyée par `GET /api` (méthode, chemin, description, paramètres).
+Quand le serveur MCP (`esp32_mcp.py`) démarre, il lit `GET /api` et crée automatiquement un outil pour chaque service (`post_led_on`, `get_led_status`...).
+Du coup, si on ajoute une route sur la carte, l'IA peut s'en servir directement, sans modifier le Python.
+On a aussi gardé deux outils "génériques" (`list_services` et `call_service`) au cas où la carte n'est pas joignable au lancement.
 
-- **Claude Code** : lancer `claude` à la racine du dépôt, le fichier `.mcp.json` est lu automatiquement (`/mcp` pour vérifier).
-- **Notre agent** (`src/ai/agents/agent.py`) : client MCP + n'importe quel LLM compatible API OpenAI (Ollama en local, Gemini, ...).
+Le serveur MCP utilise le protocole standard, donc il marche avec n'importe quel client MCP :
+
+- Claude Code (c'est ce qu'on a utilisé pour la démo) : on lance `claude` à la racine du projet, il lit `.mcp.json` tout seul. On lui demande par exemple "allume la LED rouge" et il appelle l'outil `post_led_on`.
+- Notre agent (`src/ai/agents/agent.py`), pour ne pas dépendre d'un client en particulier : il se connecte au serveur MCP et à un LLM compatible avec l'API OpenAI (Ollama en local, Gemini...).
 
 ```
-# PowerShell. Ollama en local (par défaut) : ollama pull qwen2.5:3b
 $env:ESP32_URL = "http://<IP>"
 python src/ai/agents/agent.py
-
-# ou un LLM distant compatible OpenAI, par exemple Gemini
-$env:LLM_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
-$env:LLM_KEY = "<clé>"
-$env:LLM_MODEL = "<modèle>"
 ```
 
-Chaîne complète : phrase en langage naturel -> LLM -> appel d'outil MCP -> requête HTTP -> ESP32.
+Le trajet d'une demande : phrase -> LLM -> outil MCP -> requête HTTP -> ESP32 -> LED.
 
-Test sans IA : `python src/ai/mcp/esp32_mcp.py --test` (affiche les outils découverts).
+Au début on a essayé avec l'application Claude Desktop, mais elle ne chargeait pas notre serveur MCP local, c'est pour ça qu'on est passés par Claude Code.
 
-### Partie 1bis : capteur
+Pour tester le serveur MCP sans IA : `python src/ai/mcp/esp32_mcp.py --test`
 
-Accéléromètre MPU6050 (module GY-521) sur le bus **I2C** (adresse 0x68). Lecture directe des registres avec `Wire` :
-réveil du capteur (registre 0x6B), puis lecture des 14 octets à partir de 0x3B (accélération, température, gyroscope).
-Conversion : 16384 LSB/g pour l'accélération, 131 LSB/(°/s) pour le gyroscope, `T = raw/340 + 36.53` pour la température.
+### Partie 1bis : le capteur
+
+On a choisi l'accéléromètre MPU6050 (module GY-521 du kit), qui communique en I2C (adresse 0x68). On lit directement ses registres avec la bibliothèque `Wire` :
+on le réveille en écrivant 0 dans le registre 0x6B, puis on lit 14 octets à partir du registre 0x3B (accélération x/y/z, température, gyroscope x/y/z).
+Conversions de la datasheet : 16384 = 1 g pour l'accélération, 131 = 1 °/s pour le gyroscope, et `T = valeur / 340 + 36.53` pour la température.
 
 ## Partie 2 : CoAP (tag `coap`)
 
-CoAP reprend le modèle REST (GET/POST sur des ressources) mais sur **UDP**, avec un en-tête binaire de 4 octets.
-Le serveur CoAP (`src/core/coap`, port 5683) expose les mêmes services que HTTP :
+CoAP fonctionne comme du REST (GET, POST sur des ressources) mais sur UDP, avec un en-tête de seulement 4 octets. On a ajouté un serveur CoAP (port 5683) qui propose les mêmes services que le serveur HTTP :
 
-| Méthode | Ressource | Rôle |
+| Méthode | Ressource | Ce que ça fait |
 |---|---|---|
 | GET | `core/status` | état |
 | POST | `core/sleep`, `core/wakeup` | veille / réveil |
-| POST | `led/on`, `led/off` | charge utile = nom de la LED (`red`), vide = toutes |
+| POST | `led/on`, `led/off` | le nom de la LED est envoyé dans le message (`red`), vide = toutes |
 | GET | `led/status` | état des LED |
 | GET | `sensors/accelerometer` | accéléromètre |
 
-Bibliothèque : "CoAP simple library" (Hirotaka Niisato). Le client CoAP de test est écrit à la main dans `src/bench/bench.py` (construction de l'en-tête, du token et des options Uri-Path).
+Côté carte on utilise la bibliothèque "CoAP simple library". Côté PC, on a écrit le client CoAP nous-mêmes dans `src/bench/bench.py` (en-tête, token, options Uri-Path), pour bien voir ce qui passe dans un message CoAP.
 
-### Méthode de comparaison
+### Comment on a comparé
 
-`python src/bench/bench.py http coap` envoie N requêtes identiques par protocole (lecture : état des LED, écriture : allumer la rouge) et mesure :
+Le script `src/bench/bench.py` envoie 30 fois la même requête avec chaque protocole. On a deux cas : une lecture (état des LED) et une écriture (allumer la LED rouge). Pour chaque cas on regarde :
 
-- la latence (médiane),
-- les octets applicatifs envoyés et reçus,
-- le nombre de paquets IP par requête (HTTP : ouverture TCP, requête, réponse, fermeture ≈ 9 ; CoAP : 2),
-- l'énergie dépensée par l'ESP32, **estimée à partir de l'état de la carte** pendant l'échange.
+- la latence (on garde la médiane),
+- le nombre d'octets envoyés et reçus,
+- le nombre de paquets IP (HTTP : ouverture de la connexion TCP, requête, réponse, fermeture, environ 9 paquets ; CoAP : 2),
+- une estimation de l'énergie dépensée par la radio de l'ESP32.
 
-Modèle d'énergie : on estime l'énergie que la **radio** de l'ESP32 dépense pour une requête, à partir du temps passé dans chaque état
-(émission, réception), multiplié par le courant de cet état (datasheet ESP32-C6-WROOM-1, 3,3 V, tableau 6-4) :
+Pour l'énergie, on part de l'état de la carte : quand elle émet, elle consomme le courant d'émission, et quand elle reçoit, le courant de réception (valeurs de la datasheet de l'ESP32-C6-WROOM-1 à 3,3 V). On multiplie chaque courant par le temps passé dans cet état :
 
 ```
 E = V x ( I_TX x t_TX + I_RX x t_RX )
-V = 3,3 V   I_TX = 316 mA (802.11g)   I_RX = 78 mA
-t_TX = octets émis par l'ESP    (données + en-têtes IP/transport + 34 o Wi-Fi par trame) x 8 / 54 Mbit/s
-t_RX = octets reçus par l'ESP   (idem) x 8 / 54 Mbit/s
+V = 3,3 V   I_TX = 316 mA   I_RX = 78 mA
+t_TX = (octets envoyés par l'ESP + en-têtes) x 8 / 54 Mbit/s
+t_RX = (octets reçus par l'ESP + en-têtes) x 8 / 54 Mbit/s
 ```
 
-Le reste du temps, l'ESP est dans le même état quel que soit le protocole (Wi-Fi connecté, veille du modem) : cette part est identique et n'entre pas dans la comparaison.
+Pour les en-têtes on compte 40 octets par paquet en TCP, 28 en UDP, plus 34 octets ajoutés par le Wi-Fi.
+Le reste du temps, la carte est dans le même état quel que soit le protocole, donc on ne le compte pas.
 
-**Latence et veille Wi-Fi.** Par défaut l'ESP32 met sa radio en veille entre deux balises du point d'accès (~100 ms).
-Une requête attend donc le prochain réveil : la latence mesurée (~100 à 170 ms) vient surtout de cette veille, pas du protocole.
-On fait donc deux séries de mesures : veille active (`WIFI_POWER_SAVE true` dans `src/config.h`, réaliste pour un objet sur batterie) et veille coupée (`false`, radio toujours allumée), qui montre la latence propre à chaque protocole.
+Au début, on calculait l'énergie avec la latence, et CoAP sortait plus gourmand que HTTP, ce qui n'avait pas de sens. En cherchant, on a vu que la latence venait surtout de la veille Wi-Fi de l'ESP32 : par défaut la radio dort et se réveille à chaque balise du point d'accès (environ toutes les 100 ms). Une requête doit donc attendre le réveil de la carte, et ça cache la différence entre les protocoles. On a donc gardé seulement le temps d'émission et de réception.
+On peut couper cette veille avec `WIFI_POWER_SAVE false` dans `src/config.h` (radio toujours allumée), mais nos mesures sont faites avec la veille, qui est le réglage normal pour un objet sur batterie.
 
-Limites : le nombre de paquets TCP est estimé (pas de capture réseau) et le débit Wi-Fi réel dépend du point d'accès. Le modèle sert à **comparer** les protocoles, pas à donner une valeur absolue.
+Limites : le nombre de paquets TCP est estimé (on n'a pas fait de capture réseau) et le vrai débit Wi-Fi dépend du point d'accès. Les valeurs servent surtout à comparer les protocoles entre eux.
 
 ### Résultats
 
-Voir `src/bench/results.md` (généré par le script, une section par série de mesures).
+Les résultats bruts sont dans `src/bench/results.md`.
 
-Mesure réelle, 30 requêtes par cas, veille Wi-Fi active (réglage par défaut) :
+30 requêtes par cas, veille Wi-Fi activée :
 
 | test | protocole | latence médiane (ms) | octets envoyés | octets reçus | paquets IP | octets sur le réseau | énergie radio ESP estimée (µJ) |
 |---|---|---|---|---|---|---|---|
@@ -153,10 +151,64 @@ Mesure réelle, 30 requêtes par cas, veille Wi-Fi active (réglage par défaut)
 | write | http | 104.9 | 97 | 180 | 9 | 637 | 91 |
 | write | coap | 144.8 | 17 | 100 | 2 | 173 | 28 |
 
-Conclusion :
+Ce qu'on en retient :
 
-- Transmissions : CoAP échange 2 paquets au lieu de 9 et environ 3,6 fois moins d'octets sur le réseau (174 contre 632). HTTP paie l'ouverture et la fermeture de la connexion TCP et des en-têtes en texte ; CoAP n'a qu'un en-tête binaire de 4 octets sur UDP.
-- Énergie : l'énergie radio estimée de l'ESP est environ 3,2 fois plus faible avec CoAP (28 µJ contre 91 µJ par requête), car la radio émet et reçoit moins longtemps.
-- Latence : les deux protocoles sont autour de 100 à 165 ms. Ce délai vient de la veille Wi-Fi de l'ESP32 (la radio ne se réveille qu'aux balises du point d'accès), pas du protocole : la différence HTTP / CoAP est noyée dans ce délai.
-- CoAP est donc plus adapté à un objet contraint sur batterie : moins de données, moins de paquets, moins d'énergie, pour le même service REST.
+- CoAP envoie 2 paquets au lieu de 9, et environ 3,6 fois moins d'octets (174 contre 632). Avec HTTP il faut ouvrir et fermer une connexion TCP à chaque fois, et les en-têtes sont en texte. CoAP envoie juste un datagramme UDP avec un petit en-tête binaire.
+- Du coup la radio travaille moins longtemps : on estime 28 µJ par requête en CoAP contre 91 µJ en HTTP, soit environ 3 fois moins.
+- Pour la latence, les deux sont entre 100 et 170 ms, à cause de la veille Wi-Fi expliquée plus haut. On ne voit donc pas vraiment de différence dans cette série.
+- Pour un objet sur batterie, CoAP est plus intéressant : on a le même service REST mais avec moins de données et moins d'énergie.
 
+## Partie 3 : MQTT (tag `mqtt`)
+
+Avec MQTT les rôles sont inversés : l'ESP32 n'est plus un serveur. Elle se connecte à un broker et publie ses données dessus, et les clients s'abonnent au broker pour les recevoir.
+
+| Topic | Sens | Contenu |
+|---|---|---|
+| `llmthings/aymeric/status` | ESP vers broker (retenu) | `{"status":"active"}` |
+| `llmthings/aymeric/leds` | ESP vers broker (retenu) | état des LED |
+| `llmthings/aymeric/accelerometer` | ESP vers broker, toutes les 5 s | mesures du capteur |
+| `llmthings/aymeric/cmd` | client vers ESP | `sleep`, `wakeup`, `led on red`, `led off` |
+| `llmthings/aymeric/error` | ESP vers broker | erreur sur une commande |
+
+Dès que l'état change (que ce soit via HTTP, CoAP ou MQTT), l'ESP republie `status` et `leds`.
+
+Broker utilisé : `broker.hivemq.com` (public, modifiable dans `src/config.h`). On avait commencé avec `test.mosquitto.org`, mais la carte n'arrivait pas à s'y connecter (erreur -4 de PubSubClient, le broker ne répondait pas à temps), alors on a changé. Bibliothèque côté carte : PubSubClient.
+
+Pour tester avec mosquitto :
+
+```
+mosquitto_sub -h broker.hivemq.com -t "llmthings/aymeric/#" -v
+mosquitto_pub -h broker.hivemq.com -t llmthings/aymeric/cmd -m "led on red"
+```
+
+### Mesures
+
+Le même script mesure MQTT (`$env:MQTT_BROKER = "broker.hivemq.com"` puis `python src/bench/bench.py`) : il publie une commande sur `cmd` et attend la réponse de la carte sur `leds`. Il écoute aussi pendant 30 s les messages que la carte publie toute seule sur `accelerometer`.
+
+30 requêtes par cas, veille Wi-Fi activée :
+
+| test | protocole | latence médiane (ms) | octets envoyés | octets reçus | paquets IP | octets sur le réseau | énergie radio ESP estimée (µJ) |
+|---|---|---|---|---|---|---|---|
+| read | http | 140.2 | 91 | 181 | 9 | 632 | 91 |
+| read | coap | 153.2 | 17 | 101 | 2 | 174 | 28 |
+| read | mqtt | 166.4 | 29 | 164 | 5 | 393 | 66 |
+| write | http | 25.2 | 97 | 180 | 9 | 637 | 91 |
+| write | coap | 9.7 | 17 | 100 | 2 | 173 | 28 |
+| write | mqtt | 154.8 | 35 | 163 | 5 | 398 | 66 |
+
+Ce qu'on en retient :
+
+- MQTT est entre les deux : 5 paquets et environ 395 octets par échange. La connexion TCP reste ouverte, donc pas besoin de la rouvrir à chaque fois comme en HTTP, mais il y a quand même les en-têtes TCP, et la carte répond avec deux messages (`status` et `leds`).
+- Énergie radio estimée : 28 µJ en CoAP, 66 µJ en MQTT, 91 µJ en HTTP.
+- La latence MQTT (environ 150-170 ms) n'est pas vraiment comparable : le message passe par le broker sur Internet, à l'aller et au retour, alors qu'en HTTP et CoAP tout reste sur le réseau local.
+- Dans cette série, pour les écritures, la radio de la carte était déjà réveillée, donc la veille Wi-Fi ne gênait plus. On voit alors la vraie différence : 9,7 ms en CoAP contre 25,2 ms en HTTP.
+- L'intérêt de MQTT, c'est surtout pour envoyer des données régulièrement : le client n'a rien à demander, la carte publie un message par mesure, et tous les abonnés le reçoivent. Le seul coût fixe, c'est de garder la connexion ouverte (un petit message `PINGREQ` de temps en temps).
+
+### Bilan
+
+| | HTTP | CoAP | MQTT |
+|---|---|---|---|
+| Transport | TCP, une connexion par requête | UDP | TCP, connexion gardée ouverte |
+| Paquets par échange | 9 | 2 | 5 |
+| Énergie radio estimée | 91 µJ | 28 µJ | 66 µJ |
+| Quand l'utiliser | simple et compris partout (navigateur, curl, IA avec MCP) | le plus léger, bien pour un objet sur batterie | quand plusieurs clients veulent recevoir des données envoyées régulièrement |
